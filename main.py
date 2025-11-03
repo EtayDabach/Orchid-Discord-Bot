@@ -1,5 +1,6 @@
 import asyncio
 import discord 
+import logging
 from discord.ext import commands
 from discord import app_commands
 import os
@@ -47,6 +48,9 @@ class CustomBot(commands.Bot):
 
 
 intents = discord.Intents.all()
+handler = logging.FileHandler(filename="discord.log", encoding="utf-8", mode="w")
+discord.utils.setup_logging(handler=handler, level=logging.INFO)
+
 bot = CustomBot(command_prefix='/', intents=intents)
 
 

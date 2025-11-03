@@ -3,6 +3,7 @@ audio/
 Irrelevant/
 *.db
 bot-env/
+discord.log
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
