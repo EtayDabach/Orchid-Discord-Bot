@@ -2,6 +2,7 @@
 audio/
 Irrelevant/
 *.db
+bot-env/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
