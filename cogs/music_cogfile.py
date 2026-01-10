@@ -8,6 +8,9 @@ import os
 import sqlite3
 import datetime as dt
 from dotenv import load_dotenv
+from lyricsgenius import Genius
+import requests
+import re
 
 from cogs.utilities import *
 from discord_servers_cogs import *
@@ -19,10 +22,23 @@ load_dotenv()
 FFMPEG_PATH = os.getenv('FFMPEG_PATH')
 ADMIN_ID = os.getenv('ADMIN_ID')
 
+# For lyrics command
+GENIUS_TOKEN = os.getenv("GENIUS_TOKEN")
+LYRICS_DB_FILE = "data/lyrics.db"
+
 
 guilds_list = all_discord_servers
 
 PLAYLIST_DB_FILE = "data/playlists.db"
+
+def sanitize_for_table_name(name: str) -> str:
+    """Cleans a string to be a valid SQL table name."""
+    if not name:
+        return ""
+    cleaned = name.lower().replace("[", "(").split("(")[0].strip() # To get rid of the "(official video)"
+    cleaned = re.sub(r'[^a-z0-9\s]', '', cleaned)
+    cleaned = re.sub(r'\s+', '_', cleaned)
+    return cleaned
 
 
 class music_cog(commands.Cog):
@@ -33,7 +49,8 @@ class music_cog(commands.Cog):
         self.YTDLP_OPTIONS = {'format': 'bestaudio/best', 'noplaylist': 'True'} # noplaylist Ture/False
 
         # Reconnect ffmpeg in case of disconnection.
-        self.FFMPEG_OPTIONS = {'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5', 'options': '-vn'}
+        # self.FFMPEG_OPTIONS = {'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5', 'options': '-vn'}
+        self.FFMPEG_OPTIONS = {'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -probesize 200M -analyzeduration 20M', 'options': '-vn -err_detect ignore_err'}
 
         # Connect to youtube
         self.ytdlp = yt_dlp.YoutubeDL(self.YTDLP_OPTIONS)
@@ -596,6 +613,147 @@ class music_cog(commands.Cog):
                 await ctx.send(embed=discord.Embed(title='There is no queue.', color=discord.Color.blurple()))
         else:
             await ctx.send(embed=discord.Embed(title='I am not connected to a voice channel...', description='Try playing something before using this commad..', color=discord.Color.blurple()))
+
+
+
+    @commands.command(name="lyrics", aliases=["lyr"], description="Give the lyrics to the current audio (if possible) or for a given song. Saves the lyrics in a database in not existing.")
+    async def lyrics(self, ctx:commands.Context, *, arg:str=None) -> None:
+        """
+        |coroutine| Give the lyrics to the current audio.
+        
+        Args:
+            ctx (commands.Context): discord.ext.commands.Context Represents the context in which a command is being invoked under.
+            arg (str, optional): Song name. Defaults to None.
+            
+        """
+        await ctx.typing()
+        session = self.check_session(ctx)
+        current_audio = session.q.current_audio
+        if (current_audio is None) and (arg is None):
+            await ctx.send(embed=discord.Embed(title='There is no audio playing or given audio name.', description="Try playing something before using this command, or given an audio name.",  color=discord.Color.blurple()))
+            return
+        
+        # Sanitizing the string for the table name
+        if current_audio and (arg is None):
+            search_title = current_audio['title']
+            table_name = sanitize_for_table_name(current_audio['title'])
+        else:
+            search_title = arg
+            table_name = sanitize_for_table_name(arg)
+
+
+        try: # Check if the requested lyrics exsist in the database (without calling the API).
+            with sqlite3.connect(LYRICS_DB_FILE) as connection:
+                print('Connected to lyrics.db (check exsisting lyrics)')
+                # Create a cursor object
+                cursor = connection.cursor()
+
+                # Write the SQL command to select all records from the given lyrics table
+                select_query = f"SELECT * FROM {table_name};"
+
+                # Execute the SQL command
+                cursor.execute(select_query)
+
+                # Fetch the first (and only) record as a tuple(id, search_title, audio_id, lyrics_title, lyrics_artist, lyrics_text, lyrics_api_path, lyrics_url)
+                lyrics_record = cursor.fetchone()
+
+            print('Disconnected from lyrics.db (check exsisting lyrics) \n')
+        except sqlite3.OperationalError as e: # Table not found, calling the API for more details and adding to the database if the unique api path is not found there.
+            print(f"from lyrics, sqlite3.OperationalError: {e}. \n")
+            try:
+                genius = Genius(GENIUS_TOKEN, timeout=30)
+
+                # Set optional flags for cleaner output
+                genius.verbose = False
+                genius.remove_section_headers = True
+
+                print(table_name)
+                song = genius.search_song(table_name)
+                print(song)
+                if song is None:
+                    await ctx.send(embed=discord.Embed(title='Something went wrong...', description="The API is not responding. Maybe this aduio don't have lyrics? Try again later.",  color=discord.Color.blurple()))
+                    return
+                    
+                if current_audio and arg is None:
+                    audio_id = current_audio['video_id']
+                else:
+                    audio_id = None
+
+                lyrics_record = (None, search_title, audio_id, song.full_title, song.artist, song.lyrics, song.api_path, song.url)
+            except requests.exceptions.HTTPError as e:
+                print(f"from lyrics, request error: {e}")
+                await ctx.send(embed=discord.Embed(title='Something went wrong...', description=f"An HTTP error occurred. {e}\nTry again later.",  color=discord.Color.blurple()))
+                return
+            except requests.exceptions.Timeout as e:
+                print(f"from lyrics, request timed out (30 seconds). Consider increasing the timeout value or checking network conditions.\n {e}")
+                await ctx.send(embed=discord.Embed(title='Request timeout exceeded', description="It was taking too long to get the lyrics...",  color=discord.Color.blurple()))
+                return
+            
+            # Save the lyrics in the database
+            try:
+                with sqlite3.connect(LYRICS_DB_FILE) as connection:
+                    print('Connected to lyrics.db (create table)')
+                    
+                    # Create a cursor object
+                    cursor = connection.cursor()
+
+                    # Create a table with the given name (if not exists)
+                    cursor.execute(f"""
+                        CREATE TABLE IF NOT EXISTS {table_name} (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            search_title TEXT,
+                            audio_id TEXT UNIQUE,
+                            lyrics_title TEXT,
+                            lyrics_artist TEXT,
+                            lyrics_text TEXT NOT NULL,
+                            lyrics_api_path TEXT UNIQUE NOT NULL,
+                            lyrics_url TEXT UNIQUE NOT NULL
+                        )
+                    """)
+
+                    # Insert a record into the new table
+                    insert_query = f""" 
+                                        INSERT INTO {table_name} (search_title, audio_id, lyrics_title, lyrics_artist, lyrics_text, lyrics_api_path, lyrics_url) 
+                                        VALUES (?, ?, ?, ?, ?, ?, ?);
+                                        """
+                    cursor.execute(insert_query, lyrics_record[1:]) # It starts with None at index 0 for the id of the table
+                    connection.commit()
+                print('Disconnected from lyrics.db (create table) \n')
+                print(f"A new table as been created named {table_name} in the database: {LYRICS_DB_FILE}.")
+            except sqlite3.IntegrityError as e: # lyrics already in the database, get the lyrics using the request results lyrics_api_path
+                print(f"from lyrics, sqlite3.IntegrityError: {e} \nThe lyrics are already in the database.")
+                with sqlite3.connect(LYRICS_DB_FILE) as connection:
+                    print('Connected to lyrics.db (get exsisting lyrics)')
+                    # Create a cursor object
+                    cursor = connection.cursor()
+
+                    # Get all table names from the database
+                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+                    all_tables = cursor.fetchall()
+
+                    # Iterate through each table to find the one with the matching lyrics_api_path
+                    for table_tuple in all_tables:
+                        table = table_tuple[0]
+                        try:
+                            select_query = f"SELECT * FROM {table} WHERE lyrics_api_path = ?;"
+                            cursor.execute(select_query, (song.api_path,))
+                            lyrics_record = cursor.fetchone()
+                            if lyrics_record: # If found
+                                break
+                        except Exception as e:
+                            print(f"from lyrics, sqlite3.IntegrityError, find table by unique api path error: {e}")
+                            await ctx.send(embed=discord.Embed(title='Something went wrong...', description="I was not able to find/save it in the database, but I still managed to give you the lyrics.\nAsk my admin why I was not able to find/save it, maybe he could come up with an answer...",  color=discord.Color.blurple()))
+                            await ctx.send(embed=discord.Embed(title=f"Lyrics for {search_title}", description=f"{lyrics_record[3]} - {lyrics_record[4]}\n\n{lyrics_record[5]}",  color=discord.Color.blurple()))
+                            return
+            print('Disconnected from lyrics.db (get exsisting lyrics) \n')
+        except Exception as e:
+            print(f"from lyrics: {e}")
+            await ctx.send(embed=discord.Embed(title='Something went wrong...', description="Ask my admin for help.",  color=discord.Color.blurple()))
+            return
+        
+        # lyrics_record = (id, search_title, audio_id, lyrics_title, lyrics_artist, lyrics_text, lyrics_api_path, lyrics_url)
+        await ctx.send(embed=discord.Embed(title=f"Lyrics for {search_title}", description=f"{lyrics_record[3]} - {lyrics_record[4]}\n\n{lyrics_record[5]}",  color=discord.Color.blurple()))
+
 
 
     # Auto disconnect when not playing anything after 15 minutes

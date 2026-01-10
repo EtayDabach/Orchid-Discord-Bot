@@ -57,7 +57,7 @@ bot = CustomBot(command_prefix='/', intents=intents)
 # Useless for now
 @bot.tree.command(name='sync', description='Admin only. Sync the commands', guilds=guilds_list)
 async def sync(interaction:discord.Interaction) -> None: # ctx:commands.Context
-    if interaction.user.id == int(ADMIN_ID): ## str to int       
+    if interaction.user.id == int(ADMIN_ID): ## str to int
         # bot.tree.clear_commands(guild=guild) # clear cached commands
         # print('Cleared chached commands')
         try:
